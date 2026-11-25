@@ -9,6 +9,9 @@ Updatable fields (a blank cell means "leave this field alone"):
     standard_auth_enabled  → User.standard_auth (true/false)
     trusted_auth           → User.trust_id
     description            → User.description
+    password               → User.password      (standard authentication only)
+    require_new_password   → User.require_new_password (true/false) — whether the
+                             user must choose a new password at next login
 
 Matching:
     * `guid` column present and filled → match on GUID. A `login` column in that
@@ -28,6 +31,8 @@ Accepted column names (case-insensitive, spaces/underscores ignored):
     standard auth         standard_auth_enabled, standard_auth
     trusted auth          trusted_auth, trust_id
     description           description
+    password              password, new_password
+    require new password  require_new_password, require_password_change
 
 Usage:
     python UserUpdate.py <env> --input PATH [--apply] [--concurrency N]
@@ -48,6 +53,22 @@ Email note:
     user's default. A user with no default email address needs `add_address(...,
     default=True, delivery_type='email', device_id=GENERIC_EMAIL_DEVICE_ID)`
     instead — the same rule UserSync.py follows.
+
+Password notes:
+    * The input file holds the password in PLAIN TEXT. Keep it out of the repo
+      and off shared drives, and delete it once the run is done — the script
+      warns when it sees a password column.
+    * A password is write-only: `GET /api/users/{id}` never returns it, so there
+      is nothing to diff against and nothing to verify. A filled password cell
+      is therefore ALWAYS written (even if it is the user's current password),
+      and the result row says `updated (not verifiable)`. Old and new values are
+      masked as `********` in the output CSV and never logged.
+    * The password goes out in its OWN `alter()` call, after the other fields.
+      A password the server rejects (complexity, history, reuse policy) then
+      fails on its own instead of taking the name/status/email change with it.
+    * Only standard authentication uses this. A user whose login is LDAP- or
+      SAML-authenticated ignores it, and a user with `standard_auth=False` keeps
+      the password on the account but cannot log in with it.
 """
 
 import argparse
@@ -71,6 +92,12 @@ GENERIC_EMAIL_DEVICE_ID = "4F549AE14DD30180A9C7A8AF57E6D08D"
 
 COLUMNS = ["row", "matched_by", "user_guid", "login", "field", "old_value",
            "new_value", "status", "details"]
+# Stands in for a password everywhere it would otherwise be written or logged.
+SECRET_MASK = "********"
+# Fields the server never reads back, so a write cannot be verified.
+UNVERIFIABLE = {"password"}
+# Fields whose cell is true/false rather than free text.
+BOOL_FIELDS = {"status", "standard_auth", "require_new_password"}
 
 # Input column aliases → canonical field name.
 ALIASES = {
@@ -83,8 +110,12 @@ ALIASES = {
     "standardauthenabled": "standard_auth", "standardauth": "standard_auth",
     "trustedauth": "trusted_auth", "trustid": "trusted_auth",
     "description": "description",
+    "password": "password", "newpassword": "password",
+    "requirenewpassword": "require_new_password",
+    "requirepasswordchange": "require_new_password",
 }
-# Fields that go straight to User.alter(), in the order they're reported.
+# Fields that go into the single bulk User.alter(), in the order they're
+# reported. `password` is deliberately absent: it gets its own alter() call.
 ALTER_FIELDS = {
     "login": "username",
     "name": "full_name",
@@ -92,7 +123,10 @@ ALTER_FIELDS = {
     "standard_auth": "standard_auth",
     "trusted_auth": "trust_id",
     "description": "description",
+    "require_new_password": "require_new_password",
 }
+# Every field this script can set, in report order.
+FIELDS = list(ALTER_FIELDS) + ["password", "email"]
 
 # ── Input ─────────────────────────────────────────────────────────────────────
 
@@ -193,9 +227,15 @@ def current_email(user) -> str:
 
 
 def current_value(user, field: str):
-    """The user's current value for a canonical field name."""
+    """The user's current value for a canonical field name.
+
+    A password has no current value to return — the server never hands one
+    back — so it reads as "" and therefore always counts as a change.
+    """
     if field == "email":
         return current_email(user)
+    if field == "password":
+        return ""
     if field == "status":
         return user.enabled
     if field == "login":
@@ -206,6 +246,8 @@ def current_value(user, field: str):
         return user.standard_auth
     if field == "trusted_auth":
         return user.trust_id
+    if field == "require_new_password":
+        return user.require_new_password
     return user.description
 
 
@@ -219,9 +261,26 @@ def wanted_value(row: dict, field: str):
     raw = row.get(field)
     if raw is None:
         return None
-    if field in ("status", "standard_auth"):
+    if field in BOOL_FIELDS:
         return _as_bool(raw, field)
     return raw
+
+
+def _display(field: str, value) -> str:
+    """A value as it may be written to the CSV — a password only ever masked."""
+    if field == "password":
+        return SECRET_MASK if value not in (None, "") else ""
+    return "" if value is None else value
+
+
+def _scrub(text, secret) -> str:
+    """A message with any occurrence of `secret` masked out.
+
+    Server errors quote what they were given often enough that a rejected
+    password could otherwise land in the results CSV or the log.
+    """
+    message = str(text)
+    return message.replace(str(secret), SECRET_MASK) if secret else message
 
 
 def _same(old, new) -> bool:
@@ -231,9 +290,13 @@ def _same(old, new) -> bool:
 
 
 def plan(user, row: dict) -> list[dict]:
-    """[{field, old, new}] for every field this row actually changes."""
+    """[{field, old, new}] for every field this row actually changes.
+
+    A filled password cell is always a change: there is no stored value to
+    compare it against.
+    """
     changes = []
-    for field in list(ALTER_FIELDS) + ["email"]:
+    for field in FIELDS:
         new = wanted_value(row, field)
         if new is None:
             continue
@@ -261,25 +324,64 @@ def set_email(user, email: str) -> str:
     return "added a default email address (no default existed)"
 
 
-def apply_changes(user, changes: list[dict]) -> str:
-    """Apply the planned changes; return a note about how."""
-    kwargs = {ALTER_FIELDS[c["field"]]: c["new"] for c in changes
-              if c["field"] in ALTER_FIELDS}
-    notes = []
-    if kwargs:
-        user.alter(**kwargs)
-        notes.append("altered " + ", ".join(sorted(kwargs)))
+def _write(outcome: dict, fields: list[str], action, note: str = "",
+           secret=None) -> None:
+    """Run one write and record (ok, note) under each field it covered.
+
+    `secret` is kept out of the recorded failure text.
+    """
+    try:
+        returned = action()
+    except Exception as exc:  # noqa: BLE001
+        for field in fields:
+            outcome[field] = (False, _scrub(exc, secret))
+    else:
+        for field in fields:
+            outcome[field] = (True, returned or note)
+
+
+def apply_changes(user, changes: list[dict]) -> dict[str, tuple[bool, str]]:
+    """Apply the planned changes; return {field: (succeeded, note)}.
+
+    Three separate writes so one rejection can't take the others down with it:
+    the plain fields in one alter(), the password in its own (a password the
+    server refuses must not block a name or status change), and the email
+    through alter()/add_address().
+    """
+    outcome: dict[str, tuple[bool, str]] = {}
+
+    plain = [c["field"] for c in changes if c["field"] in ALTER_FIELDS]
+    if plain:
+        kwargs = {ALTER_FIELDS[field]: next(c["new"] for c in changes
+                                            if c["field"] == field)
+                  for field in plain}
+        _write(outcome, plain, lambda: user.alter(**kwargs),
+               note="altered " + ", ".join(sorted(kwargs)))
+
+    password = next((c["new"] for c in changes if c["field"] == "password"), None)
+    if password is not None:
+        _write(outcome, ["password"], lambda: user.alter(password=password),
+               note="password set", secret=password)
+
     email = next((c["new"] for c in changes if c["field"] == "email"), None)
     if email is not None:
-        notes.append(set_email(user, email))
-    return "; ".join(notes)
+        _write(outcome, ["email"], lambda: set_email(user, email))
+
+    return outcome
 
 
 def verify(conn, user_id: str, changes: list[dict]) -> dict[str, bool]:
-    """Re-read the user and check each intended field actually changed."""
+    """Re-read the user and check each intended field actually changed.
+
+    Fields in UNVERIFIABLE are skipped — the server does not return them, so
+    their write outcome is all there is to go on.
+    """
+    fields = [c["field"] for c in changes if c["field"] not in UNVERIFIABLE]
+    if not fields:
+        return {}
     fresh = User(conn, id=user_id)
     return {c["field"]: _same(current_value(fresh, c["field"]), c["new"])
-            for c in changes}
+            for c in changes if c["field"] in fields}
 
 
 # ── One row ───────────────────────────────────────────────────────────────────
@@ -289,7 +391,8 @@ def process(conn, row: dict, index: dict[str, list[str]], do_apply: bool) -> lis
     """Result rows for one input row."""
     def result(field="", old="", new="", status="", details="",
                guid="", login="", matched_by=""):
-        return [row["row"], matched_by, guid, login, field, old, new, status, details]
+        return [row["row"], matched_by, guid, login, field,
+                _display(field, old), _display(field, new), status, details]
 
     guid, login = row.get("guid"), row.get("login")
     try:
@@ -340,20 +443,30 @@ def process(conn, row: dict, index: dict[str, list[str]], do_apply: bool) -> lis
                        guid=user_id, login=current_login, matched_by=matched_by)
                 for c in changes]
 
+    outcome = apply_changes(user, changes)
     try:
-        note = apply_changes(user, changes)
         verified = verify(conn, user_id, changes)
     except Exception as exc:  # noqa: BLE001
-        return [result(field=c["field"], old=c["old"], new=c["new"], status="error",
-                       guid=user_id, login=current_login, matched_by=matched_by,
-                       details=str(exc)) for c in changes]
+        verified = {}
+        logger.warning("row {row}: could not re-read {login} to verify: {err}",
+                       row=row["row"], login=current_login, err=exc)
 
-    return [result(field=c["field"], old=c["old"], new=c["new"],
-                   status="updated" if verified.get(c["field"]) else "not applied",
-                   guid=user_id, login=current_login, matched_by=matched_by,
-                   details=note if verified.get(c["field"])
-                   else "the server did not report the new value")
-            for c in changes]
+    rows = []
+    for change in changes:
+        field = change["field"]
+        ok, note = outcome.get(field, (False, "no write was attempted"))
+        if not ok:
+            status, details = "error", note
+        elif field in UNVERIFIABLE:
+            status, details = "updated", f"{note} (not verifiable — write-only field)"
+        elif verified.get(field):
+            status, details = "updated", note
+        else:
+            status, details = "not applied", "the server did not report the new value"
+        rows.append(result(field=field, old=change["old"], new=change["new"],
+                           status=status, details=details, guid=user_id,
+                           login=current_login, matched_by=matched_by))
+    return rows
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -368,6 +481,12 @@ def main(env: str, input_path: Path, do_apply: bool = False,
         raise ValueError(f"No usable rows in {input_path} — check the column names.")
     logger.info("{n} row(s) from {path}; {mode}", n=len(rows), path=input_path,
                 mode="APPLY" if do_apply else "DRY RUN — nothing will be changed")
+
+    with_password = sum(1 for r in rows if r.get("password"))
+    if with_password:
+        logger.warning("{n} row(s) carry a password in plain text. Keep {path} out "
+                       "of source control and delete it after the run.",
+                       n=with_password, path=input_path)
 
     conn = get_mstrio_connection(config=config)
     try:
