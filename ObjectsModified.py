@@ -107,6 +107,7 @@ from mstrio.utils.helper import camel_to_snake
 from mstrio.utils.version_helper import meets_minimal_version
 
 from mstrio_core import (
+    ancestor_chain,
     MstrConfig,
     OBJECT_TYPE_ID_MAP,
     get_mstrio_connection,
@@ -283,11 +284,16 @@ def _resolve_area_roots(conn, project) -> dict[str, str]:
 
 
 def _area(ancestors: list[dict], roots: dict[str, str]) -> str:
-    """Area from the top-level folder (ancestors[0] is the project root):
-    GUID match first, then name for any area whose GUID wasn't resolved."""
-    if len(ancestors) < 2:
+    """Area from the top-level folder: GUID match first, then name for any area
+    whose GUID wasn't resolved.
+
+    `ancestor_chain` orders the ancestors root-first by `level` rather than
+    trusting the order the API returned them in, so chain[0] is the project and
+    chain[1] is the top-level folder under it."""
+    chain = ancestor_chain(ancestors)
+    if len(chain) < 2:
         return 'Other'
-    top = ancestors[1]
+    top = chain[1]
     top_id = (top.get('id') or '').upper()
     for area, fid in roots.items():
         if fid.upper() == top_id:

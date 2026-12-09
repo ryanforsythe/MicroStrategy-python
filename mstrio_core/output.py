@@ -146,25 +146,73 @@ def read_excel(
     return df
 
 
-def object_location(ancestors: list[dict]) -> str:
+def ancestor_chain(ancestors: list[dict]) -> list[dict]:
+    """A MicroStrategy ancestors list ordered root-first.
+
+    Entries are ordered by their "level", highest first, rather than taken in
+    the order the API happened to return them — the response does not guarantee
+    an order, and mstrio-py's own `Entity.location` sorts the same way
+    (`sorted(self.ancestors, key=lambda x: -x["level"])`). In an ancestors list
+    level 1 is the immediate parent and the highest level is the project, so
+    the result starts at the project and ends at the containing folder.
+
+    When any entry has no "level" the given order is kept, so a payload without
+    the key behaves as it always did.
+
+    Args:
+        ancestors: List of ancestor dicts, each containing at least a "name"
+                   key, and normally a "level" key. Entries with no "name" are
+                   dropped. `None` is treated as empty.
+
+    Returns:
+        The ancestors, root first. Use it when you need the ancestor dicts
+        themselves (an id, say); for a path string use `object_location`.
+
+    Example:
+        parent = ancestor_chain(info["ancestors"])[-1]   # containing folder
+        top = ancestor_chain(info["ancestors"])[1]       # top-level folder
+    """
+    named = [a for a in (ancestors or []) if "name" in a]
+    if named and all("level" in a for a in named):
+        return sorted(named, key=lambda a: -a["level"])
+    return named
+
+
+def object_location(ancestors: list[dict], sep: str = "/") -> str:
     """
     Build a folder path string from a MicroStrategy ancestors list.
 
     The ancestors list is returned by the REST API when includeAncestors=true.
-    The first entry is always the root node; we skip it and join the rest.
+    The highest-level entry is the root node (the project); it is skipped and
+    the rest are joined. The object's own name is not in `ancestors`, so the
+    result is the folder path the object sits in, not the object's own path.
+
+    Entries are ordered by `ancestor_chain`, which sorts by "level" rather than
+    trusting the order the API returned.
 
     Args:
-        ancestors: List of ancestor dicts, each containing at least a "name" key.
+        ancestors: List of ancestor dicts, each containing at least a "name"
+                   key, and normally a "level" key.
+        sep:       Path separator. Defaults to "/", matching mstrio-py's
+                   `Entity.location`. Pass "\\" when a folder name may itself
+                   contain "/" — real folders do (e.g. "**New Reports -
+                   Beginning 03/22/16"), and a "/"-joined path through one of
+                   them cannot be split back into folder names.
 
     Returns:
-        Slash-prefixed path string, e.g. "/Shared Reports/Finance".
+        Separator-prefixed path string, e.g. "/Shared Reports/Finance".
+        Just the separator when there is no folder above the object (root only,
+        or no ancestors at all).
 
     Example:
         location = object_location(search_result["ancestors"])
+        location = object_location(info["ancestors"], sep="\\")
     """
-    named = [a["name"] for a in ancestors if "name" in a]
-    # named[0] is the root ("MicroStrategy Object") — skip it
-    return "/" + "/".join(named[1:]) if len(named) > 1 else "/"
+    chain = ancestor_chain(ancestors)
+    if len(chain) < 2:
+        return sep
+    # chain[0] is the root (the project) — skip it
+    return sep + sep.join(a["name"] for a in chain[1:])
 
 
 def to_dataframe(data: Union[list[dict], dict]) -> pd.DataFrame:

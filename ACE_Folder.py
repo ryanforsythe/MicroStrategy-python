@@ -60,7 +60,8 @@ from mstrio.object_management import Folder, full_search
 from mstrio.server import Environment
 from mstrio.types import ObjectTypes
 
-from mstrio_core import MstrConfig, get_mstrio_connection, write_csv, write_excel, read_excel
+from mstrio_core import (MstrConfig, get_mstrio_connection, object_location,
+                         write_csv, write_excel, read_excel)
 from mstrio_core.config import MstrEnvironment
 
 # ── Workstation import (uncomment when running from Workstation) ──────────────
@@ -125,10 +126,10 @@ def _is_profile_folder(name: str, ancestors: list[dict]) -> bool:
 
 
 def _folder_path(ancestors: list[dict]) -> str:
-    """Path excluding the project root (ancestors[0]) and the folder's own name
-    (which is never in `ancestors`)."""
-    named = [a['name'] for a in (ancestors or []) if 'name' in a]
-    return '/' + '/'.join(named[1:]) if len(named) > 1 else '/'
+    """Path excluding the project root and the folder's own name (which is never
+    in `ancestors`). The shared helper orders the entries by `level` first — the
+    API does not guarantee the order it returns them in."""
+    return object_location(ancestors)
 
 
 def _parse_bool(val, default: bool = False) -> bool:

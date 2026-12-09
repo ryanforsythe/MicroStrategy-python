@@ -14,7 +14,10 @@ Output columns:
     ObjectTypeDesc         – Object type name, e.g. REPORT_DEFINITION
     ObjectSubTypeID        – Object subtype (int)
     ObjectSubTypeDesc      – Object subtype name, e.g. REPORT_GRID
-    ObjectLocation         – Backslash folder path the object sits in
+    ObjectLocation         – Folder path the object sits in, project name
+                             and object name excluded, e.g.
+                             \\Public Objects\\Reports\\AgriLabs Shared Reports
+                             (backslash: a folder name can contain "/")
     HiddenFlag             – True / False
     OwnerID / OwnerName    – Object owner
     TrusteeID / TrusteeName            – Who the ACL entry is for
@@ -61,8 +64,10 @@ How the data is gathered
 Two passes, because neither call alone is enough:
 
   * a recursive walk of the folder tree (`GET /api/folders/{id}`) gives the
-    parent of every object, which is the only way to build ObjectLocation —
-    search results carry no `ancestors`;
+    parent of every object — search results carry no `ancestors`, and the walk
+    costs one call per FOLDER rather than one per object, which is the whole
+    reason it is here. (The per-object equivalent is mstrio's
+    `Object(conn, id=, type=).location`, which this script falls back to.)
   * one `full_search(root=...)` gives every object's `acl` in a single call,
     which the folder listing does not return (its `acg` is the CONNECTED
     user's rights on the object, not the object's ACL).
@@ -86,7 +91,8 @@ from mstrio.helpers import Rights
 from mstrio.object_management import full_search
 from mstrio.types import ObjectSubTypes, ObjectTypes
 
-from mstrio_core import MstrConfig, MstrRestSession, folder_contents, write_csv
+from mstrio_core import (MstrConfig, MstrRestSession, folder_contents,
+                         object_location, write_csv)
 from mstrio_core.config import MstrEnvironment
 from mstrio_core.search import folder_path_to_guid
 
@@ -95,7 +101,11 @@ from mstrio_core.search import folder_path_to_guid
 ENVS = [e.value for e in MstrEnvironment]
 DEFAULT_CONCURRENCY = 10
 FOLDER_TYPE = 8                 # ObjectTypes.FOLDER
-PATH_SEP = "\\"                 # Workstation shows folder paths backslashed
+# Backslash, not the "/" of mstrio's Object.location: a folder name can itself
+# contain "/" — a real one is "**New Reports - Beginning 03/22/16" — and a
+# "/"-joined path through it cannot be split back into folder names. The walk
+# and object_location() both have to use this, so it is not a free choice.
+PATH_SEP = "\\"
 
 # The Workstation "Advanced View" columns, in the order that dialog shows them.
 # USE_EXECUTE (2) is deprecated and has no column of its own; it still shows up
@@ -113,7 +123,15 @@ RIGHT_COLUMNS = [
 # Masks behind the Permissions dropdown. DENIED_ALL and FULL_CONTROL share the
 # same mask (255) and are told apart by the entry's `deny` flag — which is why
 # mstrio's own Permissions enum is string-based rather than an IntFlag.
-PERMISSION_LABELS = {0: "Default All", 69: "Consume", 197: "View", 221: "Modify"}
+PERMISSION_LABELS = {69: "Consume", 197: "View", 221: "Modify"}
+
+# Bits that are masked off before a mask is matched against a named permission.
+# INHERITABLE rides in the same int on some payloads, and USE_EXECUTE (2) is
+# deprecated, has no column of its own, and is set alongside the real rights by
+# some servers — a real entry came back as 199, which is View (197) plus that
+# bit, and would otherwise be reported as "Custom".
+LABEL_IGNORED_BITS = int(Rights.INHERITABLE) | int(Rights.USE_EXECUTE)
+FULL_RIGHTS = 0xFF & ~LABEL_IGNORED_BITS    # "Full Control" / "Denied All"
 
 # Kept as two lists, not one: the blank row for an object with no ACL has to
 # blank exactly the ACL half, and slicing the combined list by index would go
@@ -166,14 +184,19 @@ def right_state(mask, flag, deny: bool) -> int:
 
 
 def permission_label(mask, deny: bool) -> str:
-    """The Permissions-dropdown name for a mask, or 'Custom'."""
-    # The INHERITABLE bit (2**29) rides in the same int on some payloads; the
-    # named permissions are combinations of the low 8 bits only.
-    mask = int(mask) & 0xFF
-    if mask == 0xFF:
+    """The Permissions-dropdown name for a mask, or 'Custom'.
+
+    RightsMask keeps the raw value; only the matching here ignores the bits in
+    LABEL_IGNORED_BITS, none of which a named permission includes.
+    """
+    raw = int(mask) & 0xFF
+    if raw == 0:                    # nothing set at all
+        return "Default All"
+    named = raw & ~LABEL_IGNORED_BITS
+    if named == FULL_RIGHTS:
         return "Denied All" if deny else "Full Control"
-    label = PERMISSION_LABELS.get(mask)
-    if label and mask and deny:
+    label = PERMISSION_LABELS.get(named)
+    if label and deny:
         return f"Custom ({label} denied)"
     return label or "Custom"
 
@@ -193,8 +216,19 @@ def object_info(session, object_id: str, object_type) -> dict:
 
 
 def ancestors_path(ancestors) -> str:
-    """A backslash path from an `ancestors` list, project root included."""
-    return PATH_SEP.join(a["name"] for a in (ancestors or []) if a.get("name"))
+    """The folder path an object sits in, from its `ancestors` list.
+
+    The shared helper does the work: it orders the entries by `level` (highest
+    first — the API does not guarantee list order) and drops the highest, which
+    is the project. The object's own name is not in `ancestors` at all, so what
+    is left is exactly the folder path. For the object whose mstrio
+    `Object.location` reads `/Focus Analytics/Public Objects/Reports/AgriLabs
+    Shared Reports/Customer Snap Shot Supporting`, this is `\\Public
+    Objects\\Reports\\AgriLabs Shared Reports` — the project name and the
+    object's own name both excluded, joined with PATH_SEP rather than the "/"
+    mstrio uses.
+    """
+    return object_location(ancestors, sep=PATH_SEP)
 
 
 def walk_tree(session, root_id: str, root_path: str) -> tuple[dict, set]:
@@ -303,7 +337,7 @@ def collect(session, conn, project_id: str, root_id: str, root_path: str,
         if item.get("type") == FOLDER_TYPE and object_id not in walked:
             extra, _ = walk_tree(
                 session, object_id,
-                location + PATH_SEP + str(item.get("name") or ""))
+                location.rstrip(PATH_SEP) + PATH_SEP + str(item.get("name") or ""))
             for extra_id, extra_record in extra.items():
                 records.setdefault(extra_id, extra_record)
 
@@ -455,8 +489,8 @@ def main(env: str, folder: str, project: str | None = None,
         folder_id = resolve_folder(session, folder)
 
         root = object_info(session, folder_id, FOLDER_TYPE)
-        root_path = ancestors_path(root.get("ancestors"))
-        root_path = (root_path + PATH_SEP if root_path else "") + root.get("name", "")
+        root_path = (ancestors_path(root.get("ancestors")).rstrip(PATH_SEP)
+                     + PATH_SEP + root.get("name", ""))
         logger.info("Project {name} ({id})", name=project_name, id=project_id)
         logger.info("Folder  {path} ({id})", path=root_path, id=folder_id)
 
