@@ -23,10 +23,12 @@ Output columns:
     TrusteeID / TrusteeName            – Who the ACL entry is for
     TrusteeTypeID / TrusteeTypeDesc    – 34 / USER
     TrusteeSubTypeID / TrusteeSubTypeDesc – 8704 USER, 8705 USER_GROUP
-    Deny                   – True when the entry denies rather than grants
-    Inheritable            – True when it propagates to children
-    RightsMask             – The raw rights bitmask
+    Deny                   – True when the trustee has any denial
+    Inheritable            – True when any of its entries propagates to children
+    RightsMask             – The granted bitmask (all grant entries OR-ed)
+    DenyRightsMask         – The denied bitmask (all deny entries OR-ed)
     PermissionLabel        – Workstation's Permissions dropdown name
+    AceCount               – How many raw ACL entries were merged into the row
     Browse, Read, Write, Delete, Control, Use, Execute
                            – -1 Deny / 0 Default / 1 Grant
 
@@ -53,11 +55,19 @@ tick in Workstation, not a denial.
 An object with no ACL entries still gets a row, with the trustee and rights
 columns blank, so nothing disappears from the report.
 
-A trustee can appear on more than one row. MicroStrategy stores grant and deny
-as separate entries, and an inheritable entry is separate from a
-non-inheritable one, so `Deny` + `Inheritable` are what tell those rows apart.
-Workstation's dialog merges them into the single row per trustee you see on
-screen; `PermissionLabel` is that dialog's Permissions column.
+One row per trustee per object, the way Workstation's ACL dialog shows it.
+
+MicroStrategy stores a trustee's grants and denials as separate ACL entries,
+and an inheritable entry separately from a non-inheritable one, so the raw ACL
+repeats a trustee. Setting "Denied All" on a trustee that already had View
+leaves the View grant in place and adds a denial, so the raw entries say both —
+and reporting that grant on its own row reads as access the trustee does not
+have. The rows are therefore merged per trustee: grants OR-ed, denials OR-ed,
+and **deny wins**, which is why such a trustee comes out as Denied All.
+`AceCount` shows how many raw entries went into a row.
+
+`--raw-aces` writes the unmerged entries instead, for when the stored ACEs
+themselves are the question rather than who can do what.
 
 How the data is gathered
 ------------------------
@@ -144,7 +154,7 @@ OBJECT_COLUMNS = [
 ACE_COLUMNS = [
     "TrusteeID", "TrusteeName", "TrusteeTypeID", "TrusteeTypeDesc",
     "TrusteeSubTypeID", "TrusteeSubTypeDesc", "Deny", "Inheritable",
-    "RightsMask", "PermissionLabel",
+    "RightsMask", "DenyRightsMask", "PermissionLabel", "AceCount",
 ] + [name for name, _ in RIGHT_COLUMNS]
 COLUMNS = OBJECT_COLUMNS + ACE_COLUMNS
 
@@ -385,25 +395,96 @@ def object_columns(record: dict, project_id: str, project_name: str) -> dict:
     }
 
 
-def ace_columns(ace: dict) -> dict:
-    """The ACL-entry half of a row, rights broken out to -1 / 0 / 1."""
+def merge_aces(acl: list[dict]) -> list[dict]:
+    """Collapse an object's ACL into one entry per trustee.
+
+    MicroStrategy stores a trustee's grants and denials as separate ACL
+    entries, and an inheritable entry separately from a non-inheritable one, so
+    the raw ACL repeats a trustee. Workstation's dialog shows one row per
+    trustee, and that row is what the trustee actually has — reporting a
+    trustee's grant entry on its own line reads as access they do not have.
+
+    Grants are OR-ed together, denials are OR-ed together, and the two are kept
+    apart so `right_states` can apply deny-wins. Entry order does not matter.
+    """
+    merged: dict[str, dict] = {}
+    for ace in acl:
+        key = ace.get("trusteeId") or ace.get("trusteeName") or ""
+        entry = merged.setdefault(key, {
+            "trusteeId": ace.get("trusteeId", ""),
+            "trusteeName": ace.get("trusteeName", ""),
+            "trusteeType": ace.get("trusteeType", ""),
+            "trusteeSubtype": ace.get("trusteeSubtype", ""),
+            "grant": 0, "denied": 0, "inheritable": False, "aces": 0,
+        })
+        rights = int(ace.get("rights") or 0)
+        if ace.get("deny"):
+            entry["denied"] |= rights
+        else:
+            entry["grant"] |= rights
+        entry["inheritable"] = entry["inheritable"] or bool(ace.get("inheritable"))
+        entry["aces"] += 1
+    return list(merged.values())
+
+
+def right_states(grant: int, denied: int) -> list[int]:
+    """-1 deny / 0 default / 1 grant per named right, deny taking precedence.
+
+    Deny wins in a MicroStrategy ACL, which is why a trustee holding a View
+    grant and a Denied All denial shows as Denied All in Workstation. A right
+    in neither mask is Default — the ACL says nothing about it.
+    """
+    return [-1 if denied & int(flag) else (1 if grant & int(flag) else 0)
+            for _, flag in RIGHT_COLUMNS]
+
+
+def effective_label(grant: int, denied: int) -> str:
+    """The Permissions-dropdown name for a trustee's net rights on an object."""
+    blocked = denied & 0xFF & ~LABEL_IGNORED_BITS
+    if blocked == FULL_RIGHTS:
+        return "Denied All"
+    if not blocked:
+        return permission_label(grant, False)
+    # Part of the grant survives the denial; label what is left of it.
+    return permission_label(grant & ~denied, False) + " (partial deny)"
+
+
+def ace_columns(entry: dict) -> dict:
+    """The ACL half of a row: one trustee's effective rights on one object."""
+    grant, denied = int(entry["grant"]), int(entry["denied"])
+    row = {
+        "TrusteeID": entry.get("trusteeId", ""),
+        "TrusteeName": entry.get("trusteeName", ""),
+        "TrusteeTypeID": entry.get("trusteeType", ""),
+        "TrusteeTypeDesc": _enum_name(ObjectTypes, entry.get("trusteeType")),
+        "TrusteeSubTypeID": entry.get("trusteeSubtype", ""),
+        "TrusteeSubTypeDesc": _enum_name(ObjectSubTypes, entry.get("trusteeSubtype")),
+        "Deny": bool(denied),
+        "Inheritable": bool(entry.get("inheritable")),
+        "RightsMask": grant,
+        "DenyRightsMask": denied,
+        "PermissionLabel": effective_label(grant, denied),
+        "AceCount": entry.get("aces", 1),
+    }
+    row.update(zip((name for name, _ in RIGHT_COLUMNS),
+                   right_states(grant, denied)))
+    return row
+
+
+def raw_ace_columns(ace: dict) -> dict:
+    """One row per raw ACL entry, for --raw-aces: no merging, no deny-wins."""
     deny = bool(ace.get("deny"))
     mask = int(ace.get("rights") or 0)
-    row = {
-        "TrusteeID": ace.get("trusteeId", ""),
-        "TrusteeName": ace.get("trusteeName", ""),
-        "TrusteeTypeID": ace.get("trusteeType", ""),
-        "TrusteeTypeDesc": _enum_name(ObjectTypes, ace.get("trusteeType")),
-        "TrusteeSubTypeID": ace.get("trusteeSubtype", ""),
-        "TrusteeSubTypeDesc": _enum_name(ObjectSubTypes, ace.get("trusteeSubtype")),
-        "Deny": deny,
-        "Inheritable": bool(ace.get("inheritable")),
-        "RightsMask": mask,
-        "PermissionLabel": permission_label(mask, deny),
-    }
-    for name, flag in RIGHT_COLUMNS:
-        row[name] = right_state(mask, flag, deny)
-    return row
+    return ace_columns({
+        "trusteeId": ace.get("trusteeId", ""),
+        "trusteeName": ace.get("trusteeName", ""),
+        "trusteeType": ace.get("trusteeType", ""),
+        "trusteeSubtype": ace.get("trusteeSubtype", ""),
+        "grant": 0 if deny else mask,
+        "denied": mask if deny else 0,
+        "inheritable": bool(ace.get("inheritable")),
+        "aces": 1,
+    })
 
 
 def blank_ace_columns(note: str) -> dict:
@@ -414,7 +495,8 @@ def blank_ace_columns(note: str) -> dict:
 
 
 def build_rows(records: dict, project_id: str, project_name: str,
-               include_hidden: bool = True) -> list[dict]:
+               include_hidden: bool = True,
+               raw_aces: bool = False) -> list[dict]:
     rows: list[dict] = []
     skipped = 0
     for record in sorted(records.values(),
@@ -430,8 +512,11 @@ def build_rows(records: dict, project_id: str, project_name: str,
                 f'# ACL UNREADABLE: {record.get("_acl_error", "")}')})
         elif not acl:
             rows.append({**base, **blank_ace_columns("# NO ACL ENTRIES")})
+        elif raw_aces:
+            rows.extend({**base, **raw_ace_columns(ace)} for ace in acl)
         else:
-            rows.extend({**base, **ace_columns(ace)} for ace in acl)
+            rows.extend({**base, **ace_columns(entry)}
+                        for entry in merge_aces(acl))
     if skipped:
         logger.info("{n} hidden object(s) left out", n=skipped)
     return rows
@@ -451,7 +536,7 @@ def resolve_folder(session, folder: str) -> str:
 
 def main(env: str, folder: str, project: str | None = None,
          output_format: str = "csv", output_dir: Path | None = None,
-         include_hidden: bool = True,
+         include_hidden: bool = True, raw_aces: bool = False,
          concurrency: int = DEFAULT_CONCURRENCY) -> list[dict]:
     """Export the ACL of every object under `folder`.
 
@@ -463,6 +548,8 @@ def main(env: str, folder: str, project: str | None = None,
         output_dir:     Directory for the output file. Defaults to
                         MstrConfig.output_dir (MSTR_OUTPUT_DIR, c:/tmp).
         include_hidden: False leaves hidden objects out of the file.
+        raw_aces:       True writes one row per raw ACL entry instead of one
+                        per trustee — no merging and no deny-wins.
         concurrency:    Parallel per-object ACL fetches (default 10).
     """
     config = MstrConfig(environment=MstrEnvironment(env))
@@ -497,7 +584,8 @@ def main(env: str, folder: str, project: str | None = None,
         records = collect(session, conn, project_id, folder_id, root_path,
                           concurrency)
 
-    rows = build_rows(records, project_id, project_name, include_hidden)
+    rows = build_rows(records, project_id, project_name, include_hidden,
+                      raw_aces)
     objects = len({row["Object_guid"] for row in rows})
 
     if output_format == "json":
@@ -533,6 +621,12 @@ if __name__ == "__main__":
     parser.add_argument("--exclude-hidden", action="store_true",
                         help="Leave hidden objects out (default: include them, "
                              "flagged in HiddenFlag).")
+    parser.add_argument("--raw-aces", action="store_true",
+                        help="One row per raw ACL entry instead of one per "
+                             "trustee. The default merges a trustee's entries "
+                             "the way Workstation's dialog does (deny wins), "
+                             "so a stale grant left behind by a Denied All is "
+                             "not reported as access.")
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
                         metavar="N",
                         help=f"Parallel per-object ACL fetches "
@@ -541,4 +635,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     main(env=args.env, folder=args.folder, project=args.project,
          output_format=args.output_format, output_dir=args.output_dir,
-         include_hidden=not args.exclude_hidden, concurrency=args.concurrency)
+         include_hidden=not args.exclude_hidden, raw_aces=args.raw_aces,
+         concurrency=args.concurrency)
