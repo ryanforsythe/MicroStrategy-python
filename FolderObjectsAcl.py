@@ -1,0 +1,510 @@
+"""
+FolderObjectsAcl.py — Export the ACL of every object in a folder tree.
+
+Walks a folder and every sub-folder under it and writes one row per ACL entry,
+with the rights broken out into the columns Workstation's Advanced View shows.
+Read-only: nothing is ever altered.
+
+Output columns:
+    Project_guid           – Project GUID
+    Project_name           – Project name
+    Object_guid            – Object GUID
+    object_name            – Object name
+    ObjectTypeID           – Object type (int)
+    ObjectTypeDesc         – Object type name, e.g. REPORT_DEFINITION
+    ObjectSubTypeID        – Object subtype (int)
+    ObjectSubTypeDesc      – Object subtype name, e.g. REPORT_GRID
+    ObjectLocation         – Backslash folder path the object sits in
+    HiddenFlag             – True / False
+    OwnerID / OwnerName    – Object owner
+    TrusteeID / TrusteeName            – Who the ACL entry is for
+    TrusteeTypeID / TrusteeTypeDesc    – 34 / USER
+    TrusteeSubTypeID / TrusteeSubTypeDesc – 8704 USER, 8705 USER_GROUP
+    Deny                   – True when the entry denies rather than grants
+    Inheritable            – True when it propagates to children
+    RightsMask             – The raw rights bitmask
+    PermissionLabel        – Workstation's Permissions dropdown name
+    Browse, Read, Write, Delete, Control, Use, Execute
+                           – -1 Deny / 0 Default / 1 Grant
+
+Usage:
+    python FolderObjectsAcl.py <env> --folder GUID_OR_PATH
+                               [--project NAME_OR_GUID] [--format csv|json]
+                               [--output-dir PATH] [--concurrency N]
+                               [--exclude-hidden]
+
+    python FolderObjectsAcl.py dev  --folder F79A4EBD4CCE5A6EFB38A8B17C0B7506
+    python FolderObjectsAcl.py prod --folder "Public Objects\\Reports\\Finance" \\
+                                    --project "Focus Analytics" --format json
+
+Output: folder_objects_acl_{env}_{YYYYMMDD_HHMM}.{csv|json}
+
+The right columns are the Workstation Advanced View columns:
+    -1 = Deny      the right's bit is set on a `deny` entry
+     0 = Default   the bit is NOT set, so the entry says nothing about it
+     1 = Grant     the bit is set on a grant entry
+
+A bit that is not set reads as 0 even on a Denied All entry — that is the grey
+tick in Workstation, not a denial.
+
+An object with no ACL entries still gets a row, with the trustee and rights
+columns blank, so nothing disappears from the report.
+
+A trustee can appear on more than one row. MicroStrategy stores grant and deny
+as separate entries, and an inheritable entry is separate from a
+non-inheritable one, so `Deny` + `Inheritable` are what tell those rows apart.
+Workstation's dialog merges them into the single row per trustee you see on
+screen; `PermissionLabel` is that dialog's Permissions column.
+
+How the data is gathered
+------------------------
+Two passes, because neither call alone is enough:
+
+  * a recursive walk of the folder tree (`GET /api/folders/{id}`) gives the
+    parent of every object, which is the only way to build ObjectLocation —
+    search results carry no `ancestors`;
+  * one `full_search(root=...)` gives every object's `acl` in a single call,
+    which the folder listing does not return (its `acg` is the CONNECTED
+    user's rights on the object, not the object's ACL).
+
+The two are then reconciled, so a gap in either is caught rather than silently
+dropped: an object the walk found but the search missed has its ACL fetched on
+its own, and an object the search found but the walk missed (a hidden
+sub-folder, if this server's folder listing filters those out) is added, with
+its location resolved from its ancestors and its contents walked in turn.
+"""
+
+import argparse
+import json
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+from loguru import logger
+from mstrio.helpers import Rights
+from mstrio.object_management import full_search
+from mstrio.types import ObjectSubTypes, ObjectTypes
+
+from mstrio_core import MstrConfig, MstrRestSession, folder_contents, write_csv
+from mstrio_core.config import MstrEnvironment
+from mstrio_core.search import folder_path_to_guid
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+
+ENVS = [e.value for e in MstrEnvironment]
+DEFAULT_CONCURRENCY = 10
+FOLDER_TYPE = 8                 # ObjectTypes.FOLDER
+PATH_SEP = "\\"                 # Workstation shows folder paths backslashed
+
+# The Workstation "Advanced View" columns, in the order that dialog shows them.
+# USE_EXECUTE (2) is deprecated and has no column of its own; it still shows up
+# in RightsMask when a server sets it.
+RIGHT_COLUMNS = [
+    ("Browse", Rights.BROWSE),
+    ("Read", Rights.READ),
+    ("Write", Rights.WRITE),
+    ("Delete", Rights.DELETE),
+    ("Control", Rights.CONTROL),
+    ("Use", Rights.USE),
+    ("Execute", Rights.EXECUTE),
+]
+
+# Masks behind the Permissions dropdown. DENIED_ALL and FULL_CONTROL share the
+# same mask (255) and are told apart by the entry's `deny` flag — which is why
+# mstrio's own Permissions enum is string-based rather than an IntFlag.
+PERMISSION_LABELS = {0: "Default All", 69: "Consume", 197: "View", 221: "Modify"}
+
+# Kept as two lists, not one: the blank row for an object with no ACL has to
+# blank exactly the ACL half, and slicing the combined list by index would go
+# quietly wrong the first time a column is added.
+OBJECT_COLUMNS = [
+    "Project_guid", "Project_name", "Object_guid", "object_name",
+    "ObjectTypeID", "ObjectTypeDesc", "ObjectSubTypeID", "ObjectSubTypeDesc",
+    "ObjectLocation", "HiddenFlag", "OwnerID", "OwnerName",
+]
+ACE_COLUMNS = [
+    "TrusteeID", "TrusteeName", "TrusteeTypeID", "TrusteeTypeDesc",
+    "TrusteeSubTypeID", "TrusteeSubTypeDesc", "Deny", "Inheritable",
+    "RightsMask", "PermissionLabel",
+] + [name for name, _ in RIGHT_COLUMNS]
+COLUMNS = OBJECT_COLUMNS + ACE_COLUMNS
+
+# ── Type / rights decoding ────────────────────────────────────────────────────
+
+
+def _is_guid(identifier) -> bool:
+    text = str(identifier or "").strip()
+    return len(text) == 32 and all(c in "0123456789abcdefABCDEF" for c in text)
+
+
+def _enum_name(enum_class, value) -> str:
+    """The enum member's name, or the bare number when the server returns a
+    value this mstrio-py build has never heard of.
+
+    Never let an unknown type kill the export: mstrio raises ValueError when a
+    value is missing from the enum, and a new or deprecated subtype showing up
+    in one folder would otherwise take the whole report down.
+    """
+    if value is None or value == "":
+        return ""
+    try:
+        return enum_class(int(value)).name
+    except (ValueError, TypeError):
+        return f"UNKNOWN_{value}"
+
+
+def right_state(mask, flag, deny: bool) -> int:
+    """-1 deny / 0 default / 1 grant for one right on one ACL entry.
+
+    A bit that is NOT set means the entry says nothing about that right, which
+    is the grey tick in Workstation's Advanced View, not a denial.
+    """
+    if not int(mask) & int(flag):
+        return 0
+    return -1 if deny else 1
+
+
+def permission_label(mask, deny: bool) -> str:
+    """The Permissions-dropdown name for a mask, or 'Custom'."""
+    # The INHERITABLE bit (2**29) rides in the same int on some payloads; the
+    # named permissions are combinations of the low 8 bits only.
+    mask = int(mask) & 0xFF
+    if mask == 0xFF:
+        return "Denied All" if deny else "Full Control"
+    label = PERMISSION_LABELS.get(mask)
+    if label and mask and deny:
+        return f"Custom ({label} denied)"
+    return label or "Custom"
+
+
+# ── Walking the folder tree — the only source of each object's location ───────
+
+
+def object_info(session, object_id: str, object_type) -> dict:
+    """One object's full definition, ancestors and ACL included.
+
+    Used only to fill gaps the search or the walk left, never in the main path.
+    """
+    response = session.get(f"/objects/{object_id}",
+                           params={"type": object_type, "includeAncestors": True})
+    response.raise_for_status()
+    return response.json()
+
+
+def ancestors_path(ancestors) -> str:
+    """A backslash path from an `ancestors` list, project root included."""
+    return PATH_SEP.join(a["name"] for a in (ancestors or []) if a.get("name"))
+
+
+def walk_tree(session, root_id: str, root_path: str) -> tuple[dict, set]:
+    """({object_id: record}, walked_folder_ids) for everything under root_id.
+
+    Breadth-first over the folder tree, carrying each folder's path down to its
+    children. Guards against a cycle (a folder reachable from itself) so a
+    malformed tree loops forever in the metadata, not here.
+    """
+    records: dict[str, dict] = {}
+    walked: set[str] = set()
+    queue = deque([(root_id, root_path)])
+    while queue:
+        folder_id, folder_path = queue.popleft()
+        if folder_id in walked:
+            continue
+        walked.add(folder_id)
+        try:
+            children = folder_contents(session, folder_id=folder_id)
+        except Exception as exc:  # noqa: BLE001 - one unreadable folder
+            logger.warning("Could not list folder {path} ({id}): {err}",
+                           path=folder_path, id=folder_id, err=exc)
+            continue
+        for child in children:
+            child_id = child.get("id")
+            if not child_id:
+                continue
+            child["_location"] = folder_path
+            records[child_id] = child
+            if child.get("type") == FOLDER_TYPE:
+                queue.append((child_id,
+                              folder_path + PATH_SEP + str(child.get("name") or "")))
+    return records, walked
+
+
+# ── Collecting — the walk for locations, the search for ACLs, then reconciled ─
+
+
+def search_objects(conn, project_id: str, root_id: str) -> dict:
+    """{object_id: search record} under root_id. Each carries its `acl`."""
+    results = full_search(conn, project=project_id, root=root_id,
+                          to_dictionary=True)
+    return {item["id"]: item for item in results or [] if item.get("id")}
+
+
+def _fill_from_search(record: dict, item: dict) -> None:
+    record["acl"] = item["acl"]
+    record.setdefault("owner", item.get("owner"))
+    if "hidden" in item:
+        record.setdefault("hidden", item["hidden"])
+
+
+def _fetch_acl(session, object_id: str, record: dict) -> bool:
+    """Fetch one object's ACL on its own. True when it worked.
+
+    An object reported with no ACL would read as "open to nobody", so a failure
+    is recorded as unknown (None) rather than empty.
+    """
+    try:
+        info = object_info(session, object_id, record.get("type"))
+        record["acl"] = info.get("acl") or []
+        record.setdefault("owner", info.get("owner"))
+        if "hidden" in info:
+            record.setdefault("hidden", info["hidden"])
+        return True
+    except Exception as exc:  # noqa: BLE001
+        record["acl"] = None        # None, not [] — "unknown", not "empty"
+        record["_acl_error"] = str(exc)
+        logger.warning("Could not read the ACL of {name} ({id}): {err}",
+                       name=record.get("name"), id=object_id, err=exc)
+        return False
+
+
+def collect(session, conn, project_id: str, root_id: str, root_path: str,
+            concurrency: int = DEFAULT_CONCURRENCY) -> dict:
+    """Every object under root_id, with its location and its ACL.
+
+    The walk and the search see slightly different things, so neither is
+    trusted on its own; whatever only one of them found is filled in from the
+    other, and anything that had to be patched up is logged.
+    """
+    records, walked = walk_tree(session, root_id, root_path)
+    found = search_objects(conn, project_id, root_id)
+    logger.info("{walked} object(s) from the folder walk, {found} from the search",
+                walked=len(records), found=len(found))
+
+    # The search reaches objects the walk may not: a hidden sub-folder that the
+    # folder listing filtered out takes its whole subtree with it. Give each
+    # one a location from its own ancestors, then walk it like any other.
+    for object_id, item in found.items():
+        if object_id in records:
+            continue
+        try:
+            location = ancestors_path(
+                object_info(session, object_id, item.get("type")).get("ancestors"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("{name} ({id}) was not found by the folder walk and "
+                           "its location could not be resolved: {err}",
+                           name=item.get("name"), id=object_id, err=exc)
+            location = ""
+        item = dict(item)
+        item["_location"] = location
+        records[object_id] = item
+        logger.info("{name} ({id}) came from the search only, not the folder walk",
+                    name=item.get("name"), id=object_id)
+        if item.get("type") == FOLDER_TYPE and object_id not in walked:
+            extra, _ = walk_tree(
+                session, object_id,
+                location + PATH_SEP + str(item.get("name") or ""))
+            for extra_id, extra_record in extra.items():
+                records.setdefault(extra_id, extra_record)
+
+    # Fold the ACL in, and fetch the ones the search did not return.
+    needs_fetch = []
+    for object_id, record in records.items():
+        item = found.get(object_id)
+        if item is not None and "acl" in item:
+            _fill_from_search(record, item)
+        else:
+            needs_fetch.append(object_id)
+
+    if needs_fetch:
+        logger.info("{n} object(s) need an individual ACL fetch "
+                    "(not returned by the search; {c} at a time)",
+                    n=len(needs_fetch), c=concurrency)
+        # Plain object GETs only — the project is already set on the session,
+        # and no worker touches set_project or starts a search, which is what
+        # makes sharing one session across threads safe here.
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            list(pool.map(lambda oid: _fetch_acl(session, oid, records[oid]),
+                          needs_fetch))
+    return records
+
+
+# ── Rows ──────────────────────────────────────────────────────────────────────
+
+
+def object_columns(record: dict, project_id: str, project_name: str) -> dict:
+    """The object-level half of a row — identical on every ACL line."""
+    owner = record.get("owner") or {}
+    return {
+        "Project_guid": project_id,
+        "Project_name": project_name,
+        "Object_guid": record.get("id", ""),
+        "object_name": record.get("name", ""),
+        "ObjectTypeID": record.get("type", ""),
+        "ObjectTypeDesc": _enum_name(ObjectTypes, record.get("type")),
+        "ObjectSubTypeID": record.get("subtype", ""),
+        "ObjectSubTypeDesc": _enum_name(ObjectSubTypes, record.get("subtype")),
+        "ObjectLocation": record.get("_location", ""),
+        "HiddenFlag": bool(record.get("hidden", False)),
+        "OwnerID": owner.get("id", ""),
+        "OwnerName": owner.get("name", ""),
+    }
+
+
+def ace_columns(ace: dict) -> dict:
+    """The ACL-entry half of a row, rights broken out to -1 / 0 / 1."""
+    deny = bool(ace.get("deny"))
+    mask = int(ace.get("rights") or 0)
+    row = {
+        "TrusteeID": ace.get("trusteeId", ""),
+        "TrusteeName": ace.get("trusteeName", ""),
+        "TrusteeTypeID": ace.get("trusteeType", ""),
+        "TrusteeTypeDesc": _enum_name(ObjectTypes, ace.get("trusteeType")),
+        "TrusteeSubTypeID": ace.get("trusteeSubtype", ""),
+        "TrusteeSubTypeDesc": _enum_name(ObjectSubTypes, ace.get("trusteeSubtype")),
+        "Deny": deny,
+        "Inheritable": bool(ace.get("inheritable")),
+        "RightsMask": mask,
+        "PermissionLabel": permission_label(mask, deny),
+    }
+    for name, flag in RIGHT_COLUMNS:
+        row[name] = right_state(mask, flag, deny)
+    return row
+
+
+def blank_ace_columns(note: str) -> dict:
+    """A row for an object that has no ACL entries, or whose ACL failed."""
+    row = {key: "" for key in ACE_COLUMNS}
+    row["TrusteeName"] = note
+    return row
+
+
+def build_rows(records: dict, project_id: str, project_name: str,
+               include_hidden: bool = True) -> list[dict]:
+    rows: list[dict] = []
+    skipped = 0
+    for record in sorted(records.values(),
+                         key=lambda r: ((r.get("_location") or "").lower(),
+                                        (r.get("name") or "").lower())):
+        if not include_hidden and record.get("hidden"):
+            skipped += 1
+            continue
+        base = object_columns(record, project_id, project_name)
+        acl = record.get("acl")
+        if acl is None:
+            rows.append({**base, **blank_ace_columns(
+                f'# ACL UNREADABLE: {record.get("_acl_error", "")}')})
+        elif not acl:
+            rows.append({**base, **blank_ace_columns("# NO ACL ENTRIES")})
+        else:
+            rows.extend({**base, **ace_columns(ace)} for ace in acl)
+    if skipped:
+        logger.info("{n} hidden object(s) left out", n=skipped)
+    return rows
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+
+def resolve_folder(session, folder: str) -> str:
+    """A folder GUID from either a GUID or a backslash path."""
+    if _is_guid(folder):
+        return folder.strip()
+    guid = folder_path_to_guid(session, folder)
+    logger.info("Folder path {path} resolved to {guid}", path=folder, guid=guid)
+    return guid
+
+
+def main(env: str, folder: str, project: str | None = None,
+         output_format: str = "csv", output_dir: Path | None = None,
+         include_hidden: bool = True,
+         concurrency: int = DEFAULT_CONCURRENCY) -> list[dict]:
+    """Export the ACL of every object under `folder`.
+
+    Args:
+        env:            Environment to connect to ("dev", "qa", or "prod").
+        folder:         Folder GUID, or a backslash path within the project.
+        project:        Project name or GUID. Defaults to the configured one.
+        output_format:  "csv" (semicolon-delimited) or "json".
+        output_dir:     Directory for the output file. Defaults to
+                        MstrConfig.output_dir (MSTR_OUTPUT_DIR, c:/tmp).
+        include_hidden: False leaves hidden objects out of the file.
+        concurrency:    Parallel per-object ACL fetches (default 10).
+    """
+    config = MstrConfig(environment=MstrEnvironment(env))
+    filename = (f"folder_objects_acl_{env}_{datetime.now():%Y%m%d_%H%M}"
+                f".{output_format}")
+    out_path = Path(output_dir or config.output_dir) / filename
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with MstrRestSession(config) as session:
+        target = project or config.project_id or config.project_name
+        if not target:
+            raise ValueError(
+                "No project given — pass --project, or set MSTR_PROJECT_ID / "
+                "MSTR_PROJECT_NAME for this environment.")
+        # GET /api/projects/{id_or_name} takes either, and answers with both,
+        # so one call covers --project in whichever form it was given.
+        response = session.get(f"/projects/{target}", scope="server")
+        response.raise_for_status()
+        project = response.json()
+        project_id = session.set_project(project_id=project["id"])
+        project_name = project.get("name", target)
+
+        conn = session.mstrio_conn
+        folder_id = resolve_folder(session, folder)
+
+        root = object_info(session, folder_id, FOLDER_TYPE)
+        root_path = ancestors_path(root.get("ancestors"))
+        root_path = (root_path + PATH_SEP if root_path else "") + root.get("name", "")
+        logger.info("Project {name} ({id})", name=project_name, id=project_id)
+        logger.info("Folder  {path} ({id})", path=root_path, id=folder_id)
+
+        records = collect(session, conn, project_id, folder_id, root_path,
+                          concurrency)
+
+    rows = build_rows(records, project_id, project_name, include_hidden)
+    objects = len({row["Object_guid"] for row in rows})
+
+    if output_format == "json":
+        out_path.write_text(json.dumps(rows, indent=2, default=str),
+                            encoding="utf-8")
+    else:
+        write_csv([[row[column] for column in COLUMNS] for row in rows],
+                  columns=COLUMNS, path=out_path)
+    logger.success("Exported {n} ACL line(s) across {objects} object(s) → {path}",
+                   n=len(rows), objects=objects, path=out_path)
+    return rows
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Export the ACL of every object in a folder and its "
+                    "sub-folders.")
+    parser.add_argument("env", choices=ENVS, help="Environment to read from.")
+    parser.add_argument("--folder", required=True, metavar="GUID_OR_PATH",
+                        help="Folder GUID, or a backslash path such as "
+                             r'"Public Objects\Reports\Finance".')
+    parser.add_argument("--project", default=None, metavar="NAME_OR_GUID",
+                        help="Project to read (default: MSTR_PROJECT_ID / "
+                             "MSTR_PROJECT_NAME).")
+    parser.add_argument("--format", dest="output_format", default="csv",
+                        choices=["csv", "json"],
+                        help="Output format (default: csv, semicolon-delimited).")
+    parser.add_argument("--output-dir", type=Path, default=None, metavar="PATH",
+                        help="Output directory (default: MSTR_OUTPUT_DIR or c:/tmp).")
+    parser.add_argument("--exclude-hidden", action="store_true",
+                        help="Leave hidden objects out (default: include them, "
+                             "flagged in HiddenFlag).")
+    parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
+                        metavar="N",
+                        help=f"Parallel per-object ACL fetches "
+                             f"(default: {DEFAULT_CONCURRENCY}).")
+
+    args = parser.parse_args()
+    main(env=args.env, folder=args.folder, project=args.project,
+         output_format=args.output_format, output_dir=args.output_dir,
+         include_hidden=not args.exclude_hidden, concurrency=args.concurrency)
