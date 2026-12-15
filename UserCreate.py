@@ -134,9 +134,10 @@ ALIASES = {
     "requirenewpassword": "require_new_password",
     "requirepasswordchange": "require_new_password",
 }
-# Canonical field name → User.create() keyword.
+# Canonical field name → User.create() keyword. `name` is deliberately absent:
+# full_name is computed as `row.get("name") or login` and passed to create()
+# explicitly, so routing it through here too would pass it twice.
 CREATE_FIELDS = {
-    "name": "full_name",
     "status": "enabled",
     "standard_auth": "standard_auth",
     "trusted_auth": "trust_id",
@@ -345,7 +346,11 @@ def memberships_of(user) -> set[str]:
 
 
 def build_kwargs(row: dict) -> dict:
-    """The User.create() keywords this row asks for (login and groups aside)."""
+    """The User.create() keywords this row asks for.
+
+    `username`, `full_name`, `memberships` and the email pair are passed
+    separately by the caller and never appear here.
+    """
     kwargs = {}
     for field, keyword in CREATE_FIELDS.items():
         raw = row.get(field)
